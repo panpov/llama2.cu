@@ -36,6 +36,28 @@ inline void cuda_check(cudaError_t error_code, const char *file, int line)
     }
 }
 
+// Helper to advise and prefetch cudaMallocManaged buffers to the GPU (supports CUDA 13+ and CUDA 12)
+void advise_and_prefetch_gpu(void* ptr, size_t size, int read_mostly) {
+#if CUDART_VERSION >= 13000
+    cudaMemLocation loc;
+    loc.type = cudaMemLocationTypeDevice;
+    loc.id = 0;
+    if (read_mostly) {
+        CUCHK(cudaMemAdvise(ptr, size, cudaMemAdviseSetReadMostly, loc));
+    }
+    CUCHK(cudaMemAdvise(ptr, size, cudaMemAdviseSetPreferredLocation, loc));
+    CUCHK(cudaMemAdvise(ptr, size, cudaMemAdviseSetAccessedBy, loc));
+    CUCHK(cudaMemPrefetchAsync(ptr, size, loc, 0, 0));
+#else
+    if (read_mostly) {
+        CUCHK(cudaMemAdvise(ptr, size, cudaMemAdviseSetReadMostly, 0));
+    }
+    CUCHK(cudaMemAdvise(ptr, size, cudaMemAdviseSetPreferredLocation, 0));
+    CUCHK(cudaMemAdvise(ptr, size, cudaMemAdviseSetAccessedBy, 0));
+    CUCHK(cudaMemPrefetchAsync(ptr, size, 0, 0));
+#endif
+}
+
 cublasHandle_t g_cublas_handle = nullptr;
 
 void create_cublas_handle() {
@@ -66,12 +88,6 @@ typedef struct {
     int seq_len; // max sequence length
 } Config;
 
-// CUDA NOTE: The TransformerWeights structure will be stored on the host, 
-// but all of the pointers in the structure will point to data on the GPU.
-// The checkpoint file is mmap-ed to the host and the weights portion 
-// is allocated on and copied to the GPU.  Then, memory_map_weights() updates  
-// these structure pointers to point to the proper location.  Happily, this
-// function is the same for both C and CUDA.
 typedef struct {
     // token embedding table
     float* token_embedding_table;    // (vocab_size, dim)
@@ -93,11 +109,8 @@ typedef struct {
     float* wcls;
 } TransformerWeights;
 
-// CUDA NOTE: The RunState structure will be stored on the host, but all of the
-// pointers in the structure will point to data on the GPU, created via
-// cudaMallocManaged. The exception is logits which is the final result of the
-// transformer & is copied from the GPU as the last step in the transformer
-// and is used by the host.
+// CUDA NOTE: With cudaMallocManaged, all RunState pointers (including logits)
+// reside in unified memory accessible to the GPU and CPU without explicit copies.
 typedef struct {
     // current wave of activations
     float *x; // activation at current time stamp (dim,)
@@ -109,8 +122,7 @@ typedef struct {
     float *k; // key (dim,)
     float *v; // value (dim,)
     float *att; // buffer for scores/attention values (n_heads, seq_len)
-    float *logits_gpu; // output logits in GPU
-    float *logits; // output logits in CPU
+    float *logits; // output logits in unified memory (written by GPU, read by CPU)
     // kv cache
     float* key_cache;   // (layer, seq_len, dim)
     float* value_cache; // (layer, seq_len, dim)
@@ -127,25 +139,54 @@ typedef struct {
 } Transformer;
 
 void malloc_run_state(RunState* s, Config* p) {
-    // we calloc instead of malloc to keep valgrind happy
     int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
-    CUCHK(cudaMallocManaged((void**)&s->x, p->dim * sizeof(float)));
-    CUCHK(cudaMallocManaged((void**)&s->xb, p->dim * sizeof(float)));
-    CUCHK(cudaMallocManaged((void**)&s->xb2, p->dim * sizeof(float)));
-    CUCHK(cudaMallocManaged((void**)&s->hb, p->hidden_dim * sizeof(float)));
-    CUCHK(cudaMallocManaged((void**)&s->hb2, p->hidden_dim * sizeof(float)));
-    CUCHK(cudaMallocManaged((void**)&s->q, p->dim * sizeof(float)));
-    CUCHK(cudaMallocManaged((void**)&s->key_cache, p->n_layers * p->seq_len * kv_dim * sizeof(float)));
-    CUCHK(cudaMallocManaged((void**)&s->value_cache, p->n_layers * p->seq_len * kv_dim * sizeof(float)));
-    CUCHK(cudaMallocManaged((void**)&s->att, p->n_heads * p->seq_len * sizeof(float)));
-    CUCHK(cudaMallocManaged((void**)&s->logits_gpu, p->vocab_size * sizeof(float)));
-    s->logits = (float *)calloc(p->vocab_size, sizeof(float));
+    size_t dim_bytes = p->dim * sizeof(float);
+    size_t hidden_bytes = p->hidden_dim * sizeof(float);
+    size_t kv_cache_bytes = (size_t)p->n_layers * p->seq_len * kv_dim * sizeof(float);
+    size_t att_bytes = (size_t)p->n_heads * p->seq_len * sizeof(float);
+    size_t logits_bytes = p->vocab_size * sizeof(float);
+
+    CUCHK(cudaMallocManaged((void**)&s->x, dim_bytes));
+    CUCHK(cudaMallocManaged((void**)&s->xb, dim_bytes));
+    CUCHK(cudaMallocManaged((void**)&s->xb2, dim_bytes));
+    CUCHK(cudaMallocManaged((void**)&s->hb, hidden_bytes));
+    CUCHK(cudaMallocManaged((void**)&s->hb2, hidden_bytes));
+    CUCHK(cudaMallocManaged((void**)&s->q, dim_bytes));
+    CUCHK(cudaMallocManaged((void**)&s->key_cache, kv_cache_bytes));
+    CUCHK(cudaMallocManaged((void**)&s->value_cache, kv_cache_bytes));
+    CUCHK(cudaMallocManaged((void**)&s->att, att_bytes));
+    CUCHK(cudaMallocManaged((void**)&s->logits, logits_bytes));
+
     // ensure all mallocs went fine
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q
-     || !s->key_cache || !s->value_cache || !s->att || !s->logits_gpu || !s->logits) {
+     || !s->key_cache || !s->value_cache || !s->att || !s->logits) {
         fprintf(stderr, "malloc failed!\n");
         exit(EXIT_FAILURE);
     }
+
+    // Advise, prefetch, and zero-initialize activation and KV cache pages on the GPU upfront
+    advise_and_prefetch_gpu(s->x, dim_bytes, 0);
+    advise_and_prefetch_gpu(s->xb, dim_bytes, 0);
+    advise_and_prefetch_gpu(s->xb2, dim_bytes, 0);
+    advise_and_prefetch_gpu(s->hb, hidden_bytes, 0);
+    advise_and_prefetch_gpu(s->hb2, hidden_bytes, 0);
+    advise_and_prefetch_gpu(s->q, dim_bytes, 0);
+    advise_and_prefetch_gpu(s->key_cache, kv_cache_bytes, 0);
+    advise_and_prefetch_gpu(s->value_cache, kv_cache_bytes, 0);
+    advise_and_prefetch_gpu(s->att, att_bytes, 0);
+    advise_and_prefetch_gpu(s->logits, logits_bytes, 0);
+
+    CUCHK(cudaMemsetAsync(s->x, 0, dim_bytes, 0));
+    CUCHK(cudaMemsetAsync(s->xb, 0, dim_bytes, 0));
+    CUCHK(cudaMemsetAsync(s->xb2, 0, dim_bytes, 0));
+    CUCHK(cudaMemsetAsync(s->hb, 0, hidden_bytes, 0));
+    CUCHK(cudaMemsetAsync(s->hb2, 0, hidden_bytes, 0));
+    CUCHK(cudaMemsetAsync(s->q, 0, dim_bytes, 0));
+    CUCHK(cudaMemsetAsync(s->key_cache, 0, kv_cache_bytes, 0));
+    CUCHK(cudaMemsetAsync(s->value_cache, 0, kv_cache_bytes, 0));
+    CUCHK(cudaMemsetAsync(s->att, 0, att_bytes, 0));
+    CUCHK(cudaMemsetAsync(s->logits, 0, logits_bytes, 0));
+    CUCHK(cudaDeviceSynchronize());
 }
 
 void free_run_state(RunState* s) {
@@ -156,8 +197,7 @@ void free_run_state(RunState* s) {
     CUCHK(cudaFree(s->hb2));
     CUCHK(cudaFree(s->q));
     CUCHK(cudaFree(s->att));
-    CUCHK(cudaFree(s->logits_gpu));
-    free(s->logits);
+    CUCHK(cudaFree(s->logits));
     CUCHK(cudaFree(s->key_cache));
     CUCHK(cudaFree(s->value_cache));
 }
@@ -203,22 +243,28 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
     int shared_weights = config->vocab_size > 0 ? 1 : 0;
     config->vocab_size = abs(config->vocab_size);
     // figure out the file size
-    fseek(file, 0, SEEK_END); // move file pointer to end of file
-    *file_size = ftell(file); // get the file size, in bytes
-    fclose(file);
-    // memory map the Transformer weights into the data pointer
-    *fd = open(checkpoint, O_RDONLY); // open in read only mode
-    if (*fd == -1) { fprintf(stderr, "open failed!\n"); exit(EXIT_FAILURE); }
-    *data = (float *)mmap(NULL, *file_size, PROT_READ, MAP_PRIVATE, *fd, 0);
-    if (*data == MAP_FAILED) { fprintf(stderr, "mmap failed!\n"); exit(EXIT_FAILURE); }
+    fseek(file, 0, SEEK_END);
+    *file_size = ftell(file);
+    *fd = -1;
+    *data = (float*)MAP_FAILED;
 
-    // allocate & copy mmap data to the gpu first
-    // TODO: allocate & copy just a portion to the GPU if the weights are too big
-    // to fit in the GPU, then copy the data only as needed while running.
+    // Allocate unified managed memory directly and read weights from file without mmap duplication
     float* weights_ptr;
     size_t weights_size = *file_size - sizeof(Config);
     CUCHK(cudaMallocManaged((void**)&weights_ptr, weights_size));
-    CUCHK(cudaMemcpy(weights_ptr, *data + sizeof(Config)/sizeof(float), weights_size, cudaMemcpyHostToDevice));
+
+    fseek(file, sizeof(Config), SEEK_SET);
+    if (fread(weights_ptr, 1, weights_size, file) != weights_size) {
+        fprintf(stderr, "failed to read weights from %s\n", checkpoint);
+        fclose(file);
+        exit(EXIT_FAILURE);
+    }
+    fclose(file);
+
+    // Advise read-mostly + GPU preferred location and prefetch weights into GPU page tables
+    advise_and_prefetch_gpu(weights_ptr, weights_size, 1);
+    CUCHK(cudaDeviceSynchronize());
+
     memory_map_weights(weights, config, weights_ptr, shared_weights);
 }
 
@@ -230,11 +276,11 @@ void build_transformer(Transformer *t, char* checkpoint_path) {
 }
 
 void free_transformer(Transformer* t) {
-    // close the memory mapping
+    // close the memory mapping if used
     if (t->data != MAP_FAILED) { munmap(t->data, t->file_size); }
     if (t->fd != -1) { close(t->fd); }
     // we cudaMallocManaged a region of memory, then hand the address to
-    // the token_embedding_table field.  Free it here.
+    // the token_embedding_table field. Free it here.
     CUCHK(cudaFree(t->weights.token_embedding_table));
     // free the RunState buffers
     free_run_state(&t->state);
@@ -469,9 +515,9 @@ float* forward(Transformer* transformer, int token, int pos) {
     int hidden_dim =  p->hidden_dim;
     int head_size = dim / p->n_heads;
 
-    // copy the token embedding into x
+    // copy the token embedding into x asynchronously on the GPU stream
     float* content_row = w->token_embedding_table + token * dim;
-    CUCHK(cudaMemcpy(x, content_row, dim*sizeof(*x), cudaMemcpyHostToDevice));
+    CUCHK(cudaMemcpyAsync(x, content_row, dim*sizeof(*x), cudaMemcpyDefault, 0));
 
     // forward all the layers
     for(unsigned long long l = 0; l < p->n_layers; l++) {
@@ -522,9 +568,9 @@ float* forward(Transformer* transformer, int token, int pos) {
     // final rmsnorm
     rmsnorm(x, x, w->rms_final_weight, dim);
 
-    // classifier into logits
-    matmul(s->logits_gpu, x, w->wcls, p->dim, p->vocab_size);
-    CUCHK(cudaMemcpy(s->logits, s->logits_gpu, p->vocab_size * sizeof(float), cudaMemcpyDeviceToHost));
+    // classifier into unified logits buffer, then synchronize so the CPU can sample directly
+    matmul(s->logits, x, w->wcls, p->dim, p->vocab_size);
+    CUCHK(cudaDeviceSynchronize());
     return s->logits;
 }
 
@@ -650,60 +696,34 @@ void encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int *
 
     // add_dummy_prefix is true by default
     // so prepend a dummy prefix token to the input string, but only if text != ""
-    // TODO: pretty sure this isn't correct in the general case but I don't have the
-    // energy to read more of the sentencepiece code to figure out what it's doing
     if (text[0] != '\0') {
         int dummy_prefix = str_lookup((char *)" ", t->sorted_vocab, t->vocab_size);
         tokens[(*n_tokens)++] = dummy_prefix;
     }
 
-    // Okay UTF-8 time. This will get messy. Here is the reference from Wikipedia:
-    // Code point ↔ UTF-8 conversion
-    // First code point	Last code point	Byte 1	Byte 2	Byte 3	Byte 4
-    // U+0000	U+007F	    0xxxxxxx
-    // U+0080	U+07FF	    110xxxxx	10xxxxxx
-    // U+0800	U+FFFF	    1110xxxx	10xxxxxx	10xxxxxx
-    // U+10000	U+10FFFF    11110xxx	10xxxxxx	10xxxxxx	10xxxxxx
-
     // process the raw (UTF-8) byte sequence of the input string
     for (char *c = text; *c != '\0'; c++) {
-
-        // reset buffer if the current byte is ASCII or a leading byte
-        // 0xC0 is 11000000, so (*c & 0xC0) keeps the first 2 bits and zeros the rest
-        // 0x80 is 10000000
-        // in UTF-8, all continuation bytes start with "10" in first two bits
-        // so in English this is: "if this byte is not a continuation byte"
         if ((*c & 0xC0) != 0x80) {
-            // this byte must be either a leading byte (11...) or an ASCII char (0x...)
-            // => reset our location, as we're starting a new UTF-8 codepoint
             str_len = 0;
         }
 
-        // append the current byte to the buffer
-        str_buffer[str_len++] = *c; // ++ is post-increment, incremented after this line
+        str_buffer[str_len++] = *c;
         str_buffer[str_len] = '\0';
 
-        // while the next character is a continuation byte, continue appending
-        // but if there are too many of them, just stop to avoid overruning str_buffer size.
         if ((*(c+1) & 0xC0) == 0x80 && str_len < 4) {
             continue;
         }
 
-        // ok c+1 is not a continuation byte, so we've read in a full codepoint
         int id = str_lookup(str_buffer, t->sorted_vocab, t->vocab_size);
 
         if (id != -1) {
-            // we found this codepoint in vocab, add it as a token
             tokens[(*n_tokens)++] = id;
         } else {
-            // byte_fallback encoding: just encode each byte as a token
-            // +3 is here because the first 3 vocab elements are <unk>, <s>, </s>
-            // so the individual bytes only start at index 3
             for (int i=0; i < str_len; i++) {
                 tokens[(*n_tokens)++] = (unsigned char)str_buffer[i] + 3;
             }
         }
-        str_len = 0; // protect against a sequence of stray UTF8 continuation bytes
+        str_len = 0;
     }
 
     // merge the best consecutive pair each iteration, according the scores in vocab_scores
@@ -713,11 +733,9 @@ void encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int *
         int best_idx = -1;
 
         for (int i=0; i < (*n_tokens-1); i++) {
-            // check if we can merge the pair (tokens[i], tokens[i+1])
             sprintf(str_buffer, "%s%s", t->vocab[tokens[i]], t->vocab[tokens[i+1]]);
             int id = str_lookup(str_buffer, t->sorted_vocab, t->vocab_size);
             if (id != -1 && t->vocab_scores[id] > best_score) {
-                // this merge pair exists in vocab! record its score and position
                 best_score = t->vocab_scores[id];
                 best_id = id;
                 best_idx = i;
@@ -725,19 +743,16 @@ void encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int *
         }
 
         if (best_idx == -1) {
-            break; // we couldn't find any more pairs to merge, so we're done
+            break;
         }
 
-        // merge the consecutive pair (best_idx, best_idx+1) into new token best_id
         tokens[best_idx] = best_id;
-        // delete token at position best_idx+1, shift the entire sequence back 1
         for (int i = best_idx+1; i < (*n_tokens-1); i++) {
             tokens[i] = tokens[i+1];
         }
-        (*n_tokens)--; // token length decreased
+        (*n_tokens)--;
     }
 
-    // add optional EOS (=2) token, if desired
     if (eos) tokens[(*n_tokens)++] = 2;
 
     free(str_buffer);
@@ -745,23 +760,21 @@ void encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int *
 
 // ----------------------------------------------------------------------------
 // The Sampler, which takes logits and returns a sampled token
-// sampling can be done in a few ways: greedy argmax, sampling, top-p sampling
 
 typedef struct {
     float prob;
     int index;
-} ProbIndex; // struct used when sorting probabilities during top-p sampling
+} ProbIndex;
 
 typedef struct {
     int vocab_size;
-    ProbIndex* probindex; // buffer used in top-p sampling
+    ProbIndex* probindex;
     float temperature;
     float topp;
     unsigned long long rng_state;
 } Sampler;
 
 int sample_argmax(float* probabilities, int n) {
-    // return the index that has the highest probability
     int max_i = 0;
     float max_p = probabilities[0];
     for (int i = 1; i < n; i++) {
@@ -774,8 +787,6 @@ int sample_argmax(float* probabilities, int n) {
 }
 
 int sample_mult(float* probabilities, int n, float coin) {
-    // sample index from probabilities (they must sum to 1!)
-    // coin is a random number in [0, 1), usually from random_f32()
     float cdf = 0.0f;
     for (int i = 0; i < n; i++) {
         cdf += probabilities[i];
@@ -783,7 +794,7 @@ int sample_mult(float* probabilities, int n, float coin) {
             return i;
         }
     }
-    return n - 1; // in case of rounding errors
+    return n - 1;
 }
 
 int compare(const void* a, const void* b) {
@@ -795,15 +806,7 @@ int compare(const void* a, const void* b) {
 }
 
 int sample_topp(float* probabilities, int n, float topp, ProbIndex* probindex, float coin) {
-    // top-p sampling (or "nucleus sampling") samples from the smallest set of
-    // tokens that exceed probability topp. This way we never sample tokens that
-    // have very low probabilities and are less likely to go "off the rails".
-    // coin is a random number in [0, 1), usually from random_f32()
-
     int n0 = 0;
-    // quicksort indices in descending order of probabilities
-    // values smaller than (1 - topp) / (n - 1) cannot be part of the result
-    // so for efficiency we crop these out as candidates before sorting
     const float cutoff = (1.0f - topp) / (n - 1);
     for (int i = 0; i < n; i++) {
         if (probabilities[i] >= cutoff) {
@@ -814,18 +817,16 @@ int sample_topp(float* probabilities, int n, float topp, ProbIndex* probindex, f
     }
     qsort(probindex, n0, sizeof(ProbIndex), compare);
 
-    // truncate the list where cumulative probability exceeds topp
     float cumulative_prob = 0.0f;
-    int last_idx = n0 - 1; // in case of rounding errors consider all elements
+    int last_idx = n0 - 1;
     for (int i = 0; i < n0; i++) {
         cumulative_prob += probindex[i].prob;
         if (cumulative_prob > topp) {
             last_idx = i;
-            break; // we've exceeded topp by including last_idx
+            break;
         }
     }
 
-    // sample from the truncated list
     float r = coin * cumulative_prob;
     float cdf = 0.0f;
     for (int i = 0; i <= last_idx; i++) {
@@ -834,7 +835,7 @@ int sample_topp(float* probabilities, int n, float topp, ProbIndex* probindex, f
             return probindex[i].index;
         }
     }
-    return probindex[last_idx].index; // in case of rounding errors
+    return probindex[last_idx].index;
 }
 
 void build_sampler(Sampler* sampler, int vocab_size, float temperature, float topp, unsigned long long rng_seed) {
@@ -842,7 +843,6 @@ void build_sampler(Sampler* sampler, int vocab_size, float temperature, float to
     sampler->temperature = temperature;
     sampler->topp = topp;
     sampler->rng_state = rng_seed;
-    // buffer only used with nucleus sampling; may not need but it's ~small
     sampler->probindex = (ProbIndex *)malloc(sampler->vocab_size * sizeof(ProbIndex));
 }
 
@@ -851,35 +851,26 @@ void free_sampler(Sampler* sampler) {
 }
 
 unsigned int random_u32(unsigned long long *state) {
-    // xorshift rng: https://en.wikipedia.org/wiki/Xorshift#xorshift.2A
     *state ^= *state >> 12;
     *state ^= *state << 25;
     *state ^= *state >> 27;
     return (*state * 0x2545F4914F6CDD1Dull) >> 32;
 }
-float random_f32(unsigned long long *state) { // random float32 in [0,1)
+float random_f32(unsigned long long *state) {
     return (random_u32(state) >> 8) / 16777216.0f;
 }
 
 int sample(Sampler* sampler, float* logits) {
-    // sample the token given the logits and some hyperparameters
     int next;
     if (sampler->temperature == 0.0f) {
-        // greedy argmax sampling: take the token with the highest probability
         next = sample_argmax(logits, sampler->vocab_size);
     } else {
-        // apply the temperature to the logits
         for (int q=0; q<sampler->vocab_size; q++) { logits[q] /= sampler->temperature; }
-        // apply softmax to the logits to get the probabilities for next token
         softmax(logits, sampler->vocab_size);
-        // flip a (float) coin (this is our source of entropy for sampling)
         float coin = random_f32(&sampler->rng_state);
-        // we sample from this distribution to get the next token
         if (sampler->topp <= 0 || sampler->topp >= 1) {
-            // simply sample from the predicted probability distribution
             next = sample_mult(logits, sampler->vocab_size, coin);
         } else {
-            // top-p (nucleus) sampling, clamping the least likely tokens to zero
             next = sample_topp(logits, sampler->vocab_size, sampler->topp, sampler->probindex, coin);
         }
     }
@@ -890,7 +881,6 @@ int sample(Sampler* sampler, float* logits) {
 // utilities: time
 
 long time_in_ms() {
-    // return time in milliseconds, for benchmarking the model speed
     struct timespec time;
     clock_gettime(CLOCK_REALTIME, &time);
     return time.tv_sec * 1000 + time.tv_nsec / 1000000;
@@ -903,50 +893,40 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     char *empty_prompt = (char *)"";
     if (prompt == NULL) { prompt = empty_prompt; }
 
-    // encode the (string) prompt into tokens sequence
     int num_prompt_tokens = 0;
-    int* prompt_tokens = (int*)malloc((strlen(prompt)+3) * sizeof(int)); // +3 for '\0', ?BOS, ?EOS
+    int* prompt_tokens = (int*)malloc((strlen(prompt)+3) * sizeof(int));
     encode(tokenizer, prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
     if (num_prompt_tokens < 1) {
         fprintf(stderr, "something is wrong, expected at least 1 prompt token\n");
         exit(EXIT_FAILURE);
     }
 
-    // start the main loop
-    long start = 0;  // used to time our code, only initialized after first iteration
-    int next;        // will store the next token in the sequence
-    int token = prompt_tokens[0]; // kick off with the first token in the prompt
-    int pos = 0;     // position in the sequence
+    long start = 0;
+    int next;
+    int token = prompt_tokens[0];
+    int pos = 0;
     while (pos < steps) {
 
-        // forward the transformer to get logits for the next token
         float* logits = forward(transformer, token, pos);
 
-        // advance the state machine
         if (pos < num_prompt_tokens - 1) {
-            // if we are still processing the input prompt, force the next prompt token
             next = prompt_tokens[pos + 1];
         } else {
-            // otherwise sample the next token from the logits
             next = sample(sampler, logits);
         }
         pos++;
 
-        // data-dependent terminating condition: the BOS (=1) token delimits sequences
         if (next == 1) { break; }
 
-        // print the token as string, decode it with the Tokenizer object
         char* piece = decode(tokenizer, token, next);
-        safe_printf(piece); // same as printf("%s", piece), but skips "unsafe" bytes
+        safe_printf(piece);
         fflush(stdout);
         token = next;
 
-        // init the timer here because the first iteration can be slower
         if (start == 0) { start = time_in_ms(); }
     }
     printf("\n");
 
-    // report achieved tok/s (pos-1 because the timer starts after first iteration)
     if (pos > 1) {
         long end = time_in_ms();
         fprintf(stderr, "achieved tok/s: %f\n", (pos-1) / (double)(end-start)*1000);
@@ -956,27 +936,21 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
 }
 
 void read_stdin(const char* guide, char* buffer, size_t bufsize) {
-    // read a line from stdin, up to but not including \n
     printf("%s", guide);
     if (fgets(buffer, bufsize, stdin) != NULL) {
         size_t len = strlen(buffer);
         if (len > 0 && buffer[len - 1] == '\n') {
-            buffer[len - 1] = '\0'; // strip newline
+            buffer[len - 1] = '\0';
         }
     }
 }
 
 // ----------------------------------------------------------------------------
 // chat loop
-// I manually inspected the tokens for a few chat conversations compared to
-// python reference and that seemed ok, but this was not thoroughly tested and
-// is not safely implemented, it's more a proof of concept atm.
 
 void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
           char *cli_user_prompt, char *cli_system_prompt, int steps) {
 
-    // buffers for reading the system prompt and user prompt from stdin
-    // you'll notice they are soomewhat haphazardly and unsafely set atm
     char system_prompt[512];
     char user_prompt[512];
     char rendered_prompt[1152];
@@ -984,36 +958,25 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
     int* prompt_tokens = (int*)malloc(1152 * sizeof(int));
     int user_idx;
 
-    // start the main loop
-    int8_t user_turn = 1; // user starts
-    int next;        // will store the next token in the sequence
-    int token;       // stores the current token to feed into the transformer
-    // int prev_token;
-    int pos = 0;     // position in the sequence
+    int8_t user_turn = 1;
+    int next;
+    int token;
+    int pos = 0;
     while (pos < steps) {
 
-        // when it is the user's turn to contribute tokens to the dialog...
         if (user_turn) {
-            // get the (optional) system prompt at position 0
             if (pos == 0) {
-                // at position 0, the user can also contribute a system prompt
                 if (cli_system_prompt == NULL) {
-                    // system prompt was not passed in, attempt to get it from stdin
                     read_stdin("Enter system prompt (optional): ", system_prompt, sizeof(system_prompt));
                 } else {
-                    // system prompt was passed in, use it
                     strcpy(system_prompt, cli_system_prompt);
                 }
             }
-            // get the user prompt
             if (pos == 0 && cli_user_prompt != NULL) {
-                // user prompt for position 0 was passed in, use it
                 strcpy(user_prompt, cli_user_prompt);
             } else {
-                // otherwise get user prompt from stdin
                 read_stdin("User: ", user_prompt, sizeof(user_prompt));
             }
-            // render user/system prompts into the Llama 2 Chat schema
             if (pos == 0 && system_prompt[0] != '\0') {
                 char system_template[] = "[INST] <<SYS>>\n%s\n<</SYS>>\n\n%s [/INST]";
                 sprintf(rendered_prompt, system_template, system_prompt, user_prompt);
@@ -1021,33 +984,26 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
                 char user_template[] = "[INST] %s [/INST]";
                 sprintf(rendered_prompt, user_template, user_prompt);
             }
-            // encode the rendered prompt into tokens
             encode(tokenizer, rendered_prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
-            user_idx = 0; // reset the user index
+            user_idx = 0;
             user_turn = 0;
             printf("Assistant: ");
         }
 
-        // determine the token to pass into the transformer next
         if (user_idx < num_prompt_tokens) {
-            // if we are still processing the input prompt, force the next prompt token
             token = prompt_tokens[user_idx++];
         } else {
-            // otherwise use the next token sampled from previous turn
             token = next;
         }
-        // EOS (=2) token ends the Assistant turn
         if (token == 2) { user_turn = 1; }
 
-        // forward the transformer to get logits for the next token
         float* logits = forward(transformer, token, pos);
         next = sample(sampler, logits);
         pos++;
 
         if (user_idx >= num_prompt_tokens && next != 2) {
-            // the Assistant is responding, so print its output
             char* piece = decode(tokenizer, token, next);
-            safe_printf(piece); // same as printf("%s", piece), but skips "unsafe" bytes
+            safe_printf(piece);
             fflush(stdout);
         }
         if (next == 2) { printf("\n"); }
@@ -1078,25 +1034,21 @@ void error_usage() {
 
 int main(int argc, char *argv[]) {
 
-    // default parameters
-    char *checkpoint_path = NULL;  // e.g. out/model.bin
+    char *checkpoint_path = NULL;
     char *tokenizer_path = (char *)"tokenizer.bin";
-    float temperature = 1.0f;   // 0.0 = greedy deterministic. 1.0 = original. don't set higher
-    float topp = 0.9f;          // top-p in nucleus sampling. 1.0 = off. 0.9 works well, but slower
-    int steps = 256;            // number of steps to run for
-    char *prompt = NULL;        // prompt string
-    unsigned long long rng_seed = 0; // seed rng with time by default
-    char *mode = (char *)"generate";    // generate|chat
-    char *system_prompt = (char *)NULL; // the (optional) system prompt to use in chat mode
+    float temperature = 1.0f;
+    float topp = 0.9f;
+    int steps = 256;
+    char *prompt = NULL;
+    unsigned long long rng_seed = 0;
+    char *mode = (char *)"generate";
+    char *system_prompt = (char *)NULL;
 
-    // poor man's C argparse so we can override the defaults above from the command line
     if (argc >= 2) { checkpoint_path = argv[1]; } else { error_usage(); }
     for (int i = 2; i < argc; i+=2) {
-        // do some basic validation
-        if (i + 1 >= argc) { error_usage(); } // must have arg after flag
-        if (argv[i][0] != '-') { error_usage(); } // must start with dash
-        if (strlen(argv[i]) != 2) { error_usage(); } // must be -x (one dash, one letter)
-        // read in the args
+        if (i + 1 >= argc) { error_usage(); }
+        if (argv[i][0] != '-') { error_usage(); }
+        if (strlen(argv[i]) != 2) { error_usage(); }
         if (argv[i][1] == 't') { temperature = atof(argv[i + 1]); }
         else if (argv[i][1] == 'p') { topp = atof(argv[i + 1]); }
         else if (argv[i][1] == 's') { rng_seed = atoi(argv[i + 1]); }
@@ -1108,28 +1060,23 @@ int main(int argc, char *argv[]) {
         else { error_usage(); }
     }
 
-    // parameter validation/overrides
     if (rng_seed <= 0) rng_seed = (unsigned int)time(NULL);
     if (temperature < 0.0) temperature = 0.0;
     if (topp < 0.0 || 1.0 < topp) topp = 0.9;
     if (steps < 0) steps = 0;
 
-    // build the Transformer via the model .bin file
     Transformer transformer;
     build_transformer(&transformer, checkpoint_path);
-    if (steps == 0 || steps > transformer.config.seq_len) steps = transformer.config.seq_len; // ovrerride to ~max length
+    if (steps == 0 || steps > transformer.config.seq_len) steps = transformer.config.seq_len;
 
-    // build the Tokenizer via the tokenizer .bin file
     Tokenizer tokenizer;
     build_tokenizer(&tokenizer, tokenizer_path, transformer.config.vocab_size);
 
-    // build the Sampler
     Sampler sampler;
     build_sampler(&sampler, transformer.config.vocab_size, temperature, topp, rng_seed);
 
     create_cublas_handle();
 
-    // run!
     if (strcmp(mode, "generate") == 0) {
         generate(&transformer, &tokenizer, &sampler, prompt, steps);
     } else if (strcmp(mode, "chat") == 0) {
@@ -1139,7 +1086,6 @@ int main(int argc, char *argv[]) {
         error_usage();
     }
 
-    // memory and file handles cleanup
     free_sampler(&sampler);
     free_tokenizer(&tokenizer);
     free_transformer(&transformer);

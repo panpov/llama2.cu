@@ -92,3 +92,5 @@ clean:
 	rm -f run
 	rm -f runq
 	rm -f runcu
+	rm -f run_umacu
+	rm -f run_swapcu
